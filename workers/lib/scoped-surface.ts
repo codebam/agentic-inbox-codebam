@@ -47,12 +47,20 @@
  * MCP surfaces carry — the draft verifier runs first, and a refusal comes
  * back as an error answer, not as a send.
  *
- * Two tools never join SCOPED_TOOL_SCOPES: unsubscribe_email fires the
- * RFC 8058 one-click POST to a URL taken from message content, and
- * get_image relays one message image through the shared SSRF guard. The
- * guardrail keeps both reachable only through an operator-minted token on
- * an explicit operator action, never by an agent or MCP session
- * (SCOPED_SURFACE_ONLY_TOOL_SCOPES, below).
+ * Six tools never join SCOPED_TOOL_SCOPES and live only on this surface,
+ * in the SCOPED_SURFACE_ONLY_TOOL_SCOPES map the /mcp gate never merges.
+ * unsubscribe_email fires the RFC 8058 one-click POST to a URL taken from
+ * message content, and get_image relays one message image through the
+ * shared SSRF guard: the guardrail keeps both reachable only through an
+ * operator-minted token on an explicit operator action, never by an agent
+ * or MCP session. register_push_topic, list_push_topics,
+ * unregister_push_topic and test_push_topic manage the ntfy notification
+ * channel (workers/lib/ntfy.ts) — the operator-supplied topic URLs every
+ * non-spam arrival fans out to, never message content — and are this
+ * surface's one group of tools that is NOT mailbox-scoped: a mailbox token
+ * registers and manages its own mailbox's topics, an app token manages
+ * the deployment's, and neither may name a mailbox in the body
+ * (ACCOUNT_SCOPED_TOOL_NAMES, below).
  *
  * Mutating calls are recorded in the target mailbox's `agent_actions` log
  * with source "scoped" (workers/lib/agent-actions.ts), the same metadata-only
@@ -67,6 +75,13 @@ import {
 	type AccessTokenScope,
 } from "../../shared/access-tokens";
 import { hashAccessToken } from "./access-tokens";
+import {
+	listNtfyTopics,
+	registerNtfyTopic,
+	sendNtfyTest,
+	unregisterNtfyTopic,
+	type NtfyTopic,
+} from "./ntfy";
 import { runAudited } from "./agent-actions";
 import { verifyAppAccessToken } from "./app-tokens";
 import { getMailboxStub } from "./email-helpers";
@@ -193,19 +208,46 @@ export const APP_ONLY_SCOPED_TOOL_SCOPES: Record<string, AccessTokenScope> = {
 
 /**
  * The tools this surface carries that the /mcp gate must never share, and
- * the scope each requires. Both fetch a URL taken from message content:
- * unsubscribe_email fires the RFC 8058 one-click POST, get_image relays
- * one message image through the SSRF guard and R2 cache. The guardrail is
- * that only an explicit operator action through an operator-minted token
- * may reach either: the names stay out of SCOPED_TOOL_SCOPES, the map the
- * /mcp gate reads, so no agent or MCP session can ever call them.
+ * the scope each requires. unsubscribe_email fires the RFC 8058 one-click
+ * POST and get_image relays one message image through the SSRF guard and
+ * R2 cache — both fetch a URL taken from message content, and the
+ * guardrail is that only an explicit operator action through an
+ * operator-minted token may reach either. The push-topic tools are here
+ * for a different reason: they are operator admin over the ntfy channel
+ * (workers/lib/ntfy.ts), fetching the operator-supplied topic URL, never
+ * message content, and they are not mailbox-scoped. Either way the names
+ * stay out of SCOPED_TOOL_SCOPES, the map the /mcp gate reads, so no
+ * agent or MCP session can ever call them.
  */
 export const SCOPED_SURFACE_ONLY_TOOL_SCOPES: Record<string, AccessTokenScope> = {
 	get_image: "read",
 	unsubscribe_email: "send",
+	// Push-topic management (workers/lib/ntfy.ts): the ntfy notification
+	// channel's admin tools. Surface-only — the /mcp gate never merges this
+	// map — and the one group here that is NOT mailbox-scoped
+	// (ACCOUNT_SCOPED_TOOL_NAMES, below): they store and fetch an
+	// operator-supplied URL, never message content.
+	register_push_topic: "manage",
+	list_push_topics: "manage",
+	unregister_push_topic: "manage",
+	test_push_topic: "manage",
 };
 // (get_image reuses the image-proxy guard and cache; it is read-scoped
 // because what it returns is message content, not a state change.)
+
+/**
+ * The surface-only tools that are NOT mailbox-scoped, and therefore take no
+ * `mailboxId` for either token kind: a mailbox token acts for its own
+ * mailbox, an app token for every mailbox. All four are push-topic
+ * management (workers/lib/ntfy.ts); every name here must also sit in
+ * SCOPED_SURFACE_ONLY_TOOL_SCOPES, so the /mcp gate never carries them.
+ */
+export const ACCOUNT_SCOPED_TOOL_NAMES: ReadonlySet<string> = new Set([
+	"register_push_topic",
+	"list_push_topics",
+	"unregister_push_topic",
+	"test_push_topic",
+]);
 
 /**
  * The one message every authentication failure answers with. A bearer
@@ -221,6 +263,21 @@ const INVALID_ACCESS_TOKEN_ERROR = "Invalid or revoked access token";
  */
 const APP_MAILBOX_ID_REQUIRED_ERROR =
 	"This token reaches every mailbox; pass mailboxId to name the one this call acts on.";
+
+/**
+ * The refusal the push-topic tools answer when the body names a mailbox:
+ * they are not mailbox-scoped, for either token kind.
+ */
+const PUSH_TOPIC_MAILBOX_ID_ERROR =
+	"Push topic tools are not mailbox-scoped; mailboxId is not accepted.";
+
+/**
+ * The refusal a mailbox token gets when it names a push topic that is not
+ * exactly its own mailbox's (an "all" or multi-mailbox row is not its to
+ * manage).
+ */
+const PUSH_TOPIC_REFUSAL_ERROR =
+	"This token manages only its own mailbox's push topics.";
 
 /** A verified mailbox-scoped caller, bound to the mailbox its token was minted for. */
 export interface ScopedMailboxAuthSuccess {
@@ -968,6 +1025,97 @@ function invokeAppOnlyScopedTool(
 	}
 }
 
+/**
+ * True when a topic row is registered for exactly one mailbox: the one
+ * named. "all" and multi-mailbox rows are not any single mailbox's to
+ * manage — a mailbox token may unregister, test or see only rows that
+ * are exactly its own.
+ */
+function isTopicOfMailbox(topic: NtfyTopic, mailboxId: string): boolean {
+	return (
+		topic.mailbox_ids !== "all" &&
+		topic.mailbox_ids.length === 1 &&
+		topic.mailbox_ids[0] === mailboxId
+	);
+}
+
+/**
+ * The one topic a call names: the row the id picks out of the store, or
+ * the refusal explaining why it is not there for this token — unknown,
+ * or (for a mailbox token) not exactly its own mailbox's.
+ */
+async function findManagedTopic(
+	env: Env,
+	auth: ScopedAuthSuccess,
+	id: string,
+): Promise<{ topic: NtfyTopic } | { error: string }> {
+	const topics = await listNtfyTopics(env);
+	const topic = topics.find((row) => row.id === id);
+	if (!topic) return { error: "Push topic not found" };
+	if (auth.kind === "mailbox" && !isTopicOfMailbox(topic, auth.mailboxId)) {
+		return { error: PUSH_TOPIC_REFUSAL_ERROR };
+	}
+	return { topic };
+}
+
+/**
+ * Run one non-mailbox-scoped surface tool: the push-topic management
+ * tools (workers/lib/ntfy.ts). A mailbox token registers with its own
+ * mailbox as the only mailbox id and may list, unregister and test only
+ * rows that are exactly its own; an app token registers with mailbox_ids
+ * "all" and may act on any row. There is no `mailboxId` to pass — the
+ * dispatcher refuses one for either kind — so the token kind alone
+ * decides who the call acts for.
+ */
+async function invokeAccountScopedTool(
+	env: Env,
+	auth: ScopedAuthSuccess,
+	toolName: string,
+	params: Record<string, unknown>,
+): Promise<unknown> {
+	switch (toolName) {
+		case "register_push_topic":
+			// registerNtfyTopic's own answer: { topic } stored, or the
+			// refusal ({ error }) the dispatcher turns into a 400.
+			return registerNtfyTopic(env, {
+				url: stringArgument(params, "url"),
+				name: optionalStringArgument(params, "name") ?? null,
+				mailboxIds: auth.kind === "mailbox" ? [auth.mailboxId] : "all",
+			});
+		case "list_push_topics": {
+			// A mailbox token sees only the rows that are exactly its own;
+			// an app token sees every row.
+			const topics = await listNtfyTopics(env);
+			return {
+				topics:
+					auth.kind === "mailbox"
+						? topics.filter((topic) => isTopicOfMailbox(topic, auth.mailboxId))
+						: topics,
+			};
+		}
+		case "unregister_push_topic": {
+			const found = await findManagedTopic(env, auth, stringArgument(params, "id"));
+			if ("error" in found) return found;
+			const removed = await unregisterNtfyTopic(env, found.topic.id);
+			if (!removed) return { error: "Push topic not found" };
+			return { ok: true };
+		}
+		case "test_push_topic": {
+			const found = await findManagedTopic(env, auth, stringArgument(params, "id"));
+			if ("error" in found) return found;
+			const result = await sendNtfyTest(env, found.topic);
+			if (!result.ok) {
+				return { error: `Test notification failed: ${result.error}` };
+			}
+			return { ok: true, status: result.status };
+		}
+		default:
+			// Unreachable through runScopedTool, which only dispatches names
+			// the scope maps carry.
+			throw new Error(`Unknown tool: ${toolName}`);
+	}
+}
+
 /** One address argument, as a lone address or a list of addresses. */
 function stringOrStringList(
 	args: Record<string, unknown>,
@@ -999,10 +1147,13 @@ function errorMessage(value: unknown): string | null {
  * The order is fixed: an unknown tool answers 404 (echoing only the tool
  * name), a body the surface cannot act on answers 400, a token without the
  * tool's scope answers 403, and only then does the tool run. What that 400
- * body refuses depends on the token kind: a mailbox token naming a
- * `mailboxId` (its token fixes the mailbox), or an app token not naming one
- * with a string (the token reaches every mailbox, so the call must say
- * which). A mailbox token runs every call in its own mailbox; an app token's
+ * body refuses depends on the tool and the token kind: a mailbox token
+ * naming a `mailboxId` (its token fixes the mailbox), an app token not
+ * naming one with a string on a mailbox-scoped tool (the token reaches
+ * every mailbox, so the call must say which), and either kind naming one
+ * on a push-topic tool (those are not mailbox-scoped — a mailbox token
+ * acts for its own mailbox, an app token for every mailbox). A mailbox
+ * token runs every mailbox-scoped call in its own mailbox; an app token's
  * mailbox-scoped calls run against the mailbox the body names, and its
  * all-mailbox tools run against all of them. A tool answer that carries an
  * `error` field — the refusal shape every tool in workers/lib/tools.ts uses —
@@ -1029,12 +1180,23 @@ export async function runScopedTool(
 	// answered 404 above): it is one of the two app-only tools.
 	const appOnly = appOnlyScope !== undefined;
 
+	// The push-topic tools are surface-only but not mailbox-scoped: a
+	// mailbox token acts for its own mailbox, an app token for every
+	// mailbox, so neither may name a mailbox in the body and neither needs
+	// one to dispatch.
+	const accountScoped = ACCOUNT_SCOPED_TOOL_NAMES.has(toolName);
+
 	const params = argumentObject(args);
 	// The mailbox the call runs against: the token's own for a mailbox token,
 	// the body's for an app token's mailbox-scoped call, and none at all for
-	// an app-only tool (which reaches every mailbox by design).
+	// an app-only tool (which reaches every mailbox by design) or a
+	// non-mailbox-scoped surface tool (which acts by token kind).
 	let mailboxId: string | null = null;
-	if (auth.kind === "mailbox") {
+	if (accountScoped) {
+		if ("mailboxId" in params) {
+			return { status: 400, body: { error: PUSH_TOPIC_MAILBOX_ID_ERROR } };
+		}
+	} else if (auth.kind === "mailbox") {
 		if ("mailboxId" in params) {
 			return {
 				status: 400,
@@ -1061,8 +1223,9 @@ export async function runScopedTool(
 	}
 
 	try {
-		const result =
-			mailboxId === null
+		const result = accountScoped
+			? await invokeAccountScopedTool(env, auth, toolName, params)
+			: mailboxId === null
 				? await invokeAppOnlyScopedTool(env, toolName, params)
 				: await invokeScopedTool(env, mailboxId, toolName, params);
 		const failure = errorMessage(result);
@@ -1072,7 +1235,10 @@ export async function runScopedTool(
 		return { status: 200, body: { ok: true, result } };
 	} catch (e) {
 		console.error(
-			`Scoped tool ${toolName} failed for ${mailboxId ?? "every mailbox"}:`,
+			`Scoped tool ${toolName} failed for ${
+				mailboxId ??
+				(accountScoped && auth.kind === "mailbox" ? auth.mailboxId : "every mailbox")
+			}:`,
 			(e as Error).message,
 		);
 		return { status: 500, body: { error: (e as Error).message } };
