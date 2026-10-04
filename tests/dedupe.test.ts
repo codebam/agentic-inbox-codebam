@@ -213,10 +213,11 @@ describe("Inbound dedupe ingest", () => {
 
 		const first = recordingContext();
 		await receiveEmail(inboundEvent(mailbox, "<ingest-dup@example.org>"), env, first.ctx);
-		// The first delivery is stored and schedules the two receive-path
-		// tasks: the auto-draft and the items extraction (both best-effort,
-		// both off the delivery path).
-		expect(first.pending).toHaveLength(2);
+		// The first delivery is stored and schedules the three receive-path
+		// tasks: the auto-draft, the items extraction and the ntfy fan-out
+		// (all best-effort, all off the delivery path; with no topic
+		// registered the fan-out is a no-op that never fetches).
+		expect(first.pending).toHaveLength(3);
 
 		const second = recordingContext();
 		await receiveEmail(inboundEvent(mailbox, "<ingest-dup@example.org>"), env, second.ctx);
