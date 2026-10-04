@@ -18,7 +18,7 @@
 
 import { SELF } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Folders } from "../shared/folders";
 import {
 	formatAccessToken,
@@ -28,6 +28,17 @@ import {
 import { APP_ACCESS_TOKENS_KEY } from "../workers/lib/app-tokens";
 import { setToolSendEmailSenderFactory } from "../workers/lib/tools";
 import type { SendEmailParams } from "../workers/email-sender";
+import {
+	ACCOUNT_SCOPED_TOOL_NAMES,
+	SCOPED_SURFACE_ONLY_TOOL_SCOPES,
+	SCOPED_TOOL_SCOPES,
+} from "../workers/lib/scoped-surface";
+import {
+	NTFY_TOPICS_KEY,
+	listNtfyTopics,
+	type NtfyTopic,
+} from "../workers/lib/ntfy";
+import type { Env } from "../workers/types";
 
 type Stub = ReturnType<typeof stubFor>;
 
@@ -199,6 +210,26 @@ async function auditRows(stub: Stub): Promise<AuditRow[]> {
 
 /** A syntactically valid 43-character base64url secret no token was minted with. */
 const WRONG_SECRET = "B".repeat(43);
+
+/** The test config needs no ntfy vars; the topic store is the R2 object. */
+const appEnv = env as unknown as Env;
+
+/** One stored topic row with test-friendly defaults. */
+function topicRow(overrides: Partial<NtfyTopic> = {}): NtfyTopic {
+	const base: NtfyTopic = {
+		id: crypto.randomUUID(),
+		url: "https://ntfy.example/topic",
+		name: null,
+		mailbox_ids: "all",
+		created_at: "2026-10-04T00:00:00.000Z",
+		last_ok_at: null,
+	};
+	return Object.assign(base, overrides);
+}
+
+afterEach(() => {
+	vi.unstubAllGlobals();
+});
 
 // ── Reads ──────────────────────────────────────────────────────────
 
@@ -736,5 +767,271 @@ describe("scoped surface app tokens", () => {
 		expect((own.body.result as { id: string }[]).map((row) => row.id)).toEqual([
 			"scoped-app-mailbox-only-1",
 		]);
+	});
+});
+
+// ── Push topics (ntfy) ─────────────────────────────────────────────
+
+describe("scoped surface push topics", () => {
+	beforeEach(resetAppTokens);
+
+	it("carries the four tools only on this surface, all at manage scope", () => {
+		for (const tool of [
+			"register_push_topic",
+			"list_push_topics",
+			"unregister_push_topic",
+			"test_push_topic",
+		] as const) {
+			expect(SCOPED_TOOL_SCOPES[tool]).toBeUndefined();
+			expect(SCOPED_SURFACE_ONLY_TOOL_SCOPES[tool]).toBe("manage");
+			expect(ACCOUNT_SCOPED_TOOL_NAMES.has(tool)).toBe(true);
+		}
+	});
+
+	it("registers for the token's own mailbox and lists only its own rows", async () => {
+		await env.BUCKET.delete(NTFY_TOPICS_KEY);
+		const mailbox = "push-topics-a@example.com";
+		const other = "push-topics-b@example.com";
+		const { token } = await mintToken(mailbox, ["manage"]);
+
+		const registered = await scopedCall("register_push_topic", token, {
+			url: "https://ntfy.example/mine",
+			name: "My phone",
+		});
+		expect(registered.status).toBe(200);
+		const topic = (registered.body.result as { topic: NtfyTopic }).topic;
+		expect(topic.url).toBe("https://ntfy.example/mine");
+		expect(topic.name).toBe("My phone");
+		expect(topic.mailbox_ids).toEqual([mailbox]);
+
+		// Two rows this token does not own: another mailbox's, and an
+		// all-mailbox row.
+		await env.BUCKET.put(
+			NTFY_TOPICS_KEY,
+			JSON.stringify({
+				topics: [
+					...(await listNtfyTopics(appEnv)),
+					topicRow({ id: "other-row", url: "https://ntfy.example/other", mailbox_ids: [other] }),
+					topicRow({ id: "all-row", url: "https://ntfy.example/all", mailbox_ids: "all" }),
+				],
+			}),
+		);
+
+		const listed = await scopedCall("list_push_topics", token);
+		expect(listed.status).toBe(200);
+		const topics = (listed.body.result as { topics: NtfyTopic[] }).topics;
+		expect(topics.map((row) => row.id)).toEqual([topic.id]);
+
+		// The other rows are only hidden from the listing, never removed.
+		expect(await listNtfyTopics(appEnv)).toHaveLength(3);
+	});
+
+	it("refuses to unregister or test a topic that is not exactly its own", async () => {
+		await env.BUCKET.delete(NTFY_TOPICS_KEY);
+		const mailbox = "push-topics-refuse@example.com";
+		const other = "push-topics-owner@example.com";
+		const { token } = await mintToken(mailbox, ["manage"]);
+		const { token: otherToken } = await mintToken(other, ["manage"]);
+
+		const foreign = await scopedCall("register_push_topic", otherToken, {
+			url: "https://ntfy.example/foreign",
+		});
+		expect(foreign.status).toBe(200);
+		const foreignId = (foreign.body.result as { topic: NtfyTopic }).topic.id;
+		await env.BUCKET.put(
+			NTFY_TOPICS_KEY,
+			JSON.stringify({
+				topics: [
+					...(await listNtfyTopics(appEnv)),
+					topicRow({ id: "all-row", url: "https://ntfy.example/all", mailbox_ids: "all" }),
+				],
+			}),
+		);
+
+		for (const id of [foreignId, "all-row"]) {
+			const unregister = await scopedCall("unregister_push_topic", token, { id });
+			expect(unregister.status).toBe(400);
+			expect(unregister.body.error).toBe(
+				"This token manages only its own mailbox's push topics.",
+			);
+
+			const test = await scopedCall("test_push_topic", token, { id });
+			expect(test.status).toBe(400);
+			expect(test.body.error).toBe(
+				"This token manages only its own mailbox's push topics.",
+			);
+		}
+
+		// The rows are untouched.
+		expect((await listNtfyTopics(appEnv)).map((row) => row.id).sort()).toEqual(
+			["all-row", foreignId].sort(),
+		);
+	});
+
+	it("unregisters and tests its own topic, and answers not-found for unknown ids", async () => {
+		await env.BUCKET.delete(NTFY_TOPICS_KEY);
+		const mailbox = "push-topics-own@example.com";
+		const { token } = await mintToken(mailbox, ["manage"]);
+		const registered = await scopedCall("register_push_topic", token, {
+			url: "https://ntfy.example/own",
+		});
+		const id = (registered.body.result as { topic: NtfyTopic }).topic.id;
+
+		const missing = await scopedCall("unregister_push_topic", token, { id: "no-such-id" });
+		expect(missing.status).toBe(400);
+		expect(missing.body.error).toBe("Push topic not found");
+
+		// test_push_topic delivers through the guarded path; the route runs
+		// in this isolate, so the stub is what the guard sees. A 2xx is a
+		// 200 carrying the delivery status and records last_ok_at.
+		const fetchImpl = vi.fn<typeof fetch>(async () => new Response(null, { status: 200 }));
+		vi.stubGlobal("fetch", fetchImpl);
+		const tested = await scopedCall("test_push_topic", token, { id });
+		expect(tested.status).toBe(200);
+		expect(tested.body.result).toEqual({ ok: true, status: 200 });
+		expect(fetchImpl).toHaveBeenCalledTimes(1);
+		expect((fetchImpl.mock.calls[0]?.[0] as Request).url).toBe("https://ntfy.example/own");
+		expect((await listNtfyTopics(appEnv))[0]?.last_ok_at).not.toBeNull();
+		vi.unstubAllGlobals();
+
+		// A delivery failure is a 400 with a clear message.
+		const failing = vi.fn<typeof fetch>(async () => new Response("nope", { status: 500 }));
+		vi.stubGlobal("fetch", failing);
+		const refused = await scopedCall("test_push_topic", token, { id });
+		expect(refused.status).toBe(400);
+		expect(refused.body.error).toContain("Test notification failed");
+		vi.unstubAllGlobals();
+
+		const removed = await scopedCall("unregister_push_topic", token, { id });
+		expect(removed.status).toBe(200);
+		expect(removed.body.result).toEqual({ ok: true });
+		expect(await listNtfyTopics(appEnv)).toEqual([]);
+	});
+
+	it("refuses an invalid URL, an overlong name and a new topic past the cap", async () => {
+		await env.BUCKET.delete(NTFY_TOPICS_KEY);
+		const mailbox = "push-topics-limits@example.com";
+		const { token } = await mintToken(mailbox, ["manage"]);
+
+		const invalid = await scopedCall("register_push_topic", token, {
+			url: "http://ntfy.example/insecure",
+		});
+		expect(invalid.status).toBe(400);
+		expect(invalid.body.error).toBe("Invalid ntfy topic URL: URL must use https://");
+
+		const longName = await scopedCall("register_push_topic", token, {
+			url: "https://ntfy.example/name-bound",
+			name: "x".repeat(81),
+		});
+		expect(longName.status).toBe(400);
+		expect(longName.body.error).toBe("Topic name must be 80 characters or fewer");
+
+		// Seed the store to the cap: a NEW url is refused, an existing one
+		// still updates.
+		const rows = Array.from({ length: 20 }, (_, index) =>
+			topicRow({
+				id: `cap-${index}`,
+				url: `https://ntfy.example/cap-${index}`,
+				mailbox_ids: [mailbox],
+			}),
+		);
+		await env.BUCKET.put(NTFY_TOPICS_KEY, JSON.stringify({ topics: rows }));
+
+		const overflow = await scopedCall("register_push_topic", token, {
+			url: "https://ntfy.example/cap-overflow",
+		});
+		expect(overflow.status).toBe(400);
+		expect(overflow.body.error).toBe(
+			"Too many ntfy topics: at most 20 are kept. Unregister one first.",
+		);
+
+		const update = await scopedCall("register_push_topic", token, {
+			url: "https://ntfy.example/cap-0",
+			name: "Refreshed",
+		});
+		expect(update.status).toBe(200);
+		expect((update.body.result as { topic: NtfyTopic }).topic.name).toBe("Refreshed");
+	});
+
+	it("refuses a mailboxId body for both token kinds", async () => {
+		const mailbox = "push-topics-body@example.com";
+		const { token } = await mintToken(mailbox, ["manage"]);
+		const { token: appToken } = await mintAppToken(["manage"], "Push-topic app token");
+
+		const answers = [
+			await scopedCall("register_push_topic", token, {
+				url: "https://ntfy.example/x",
+				mailboxId: mailbox,
+			}),
+			await scopedCall("list_push_topics", appToken, { mailboxId: mailbox }),
+			await scopedCall("unregister_push_topic", token, { id: "x", mailboxId: mailbox }),
+			await scopedCall("test_push_topic", appToken, { id: "x", mailboxId: mailbox }),
+		];
+		for (const answer of answers) {
+			expect(answer.status).toBe(400);
+			expect(answer.body.error).toBe(
+				"Push topic tools are not mailbox-scoped; mailboxId is not accepted.",
+			);
+		}
+	});
+
+	it("registers for every mailbox with an app token and may act on any row", async () => {
+		await env.BUCKET.delete(NTFY_TOPICS_KEY);
+		const mailbox = "push-topics-app-target@example.com";
+		const { token: mailboxToken } = await mintToken(mailbox, ["manage"]);
+		const { token: appToken } = await mintAppToken(["manage"], "All-mailbox push-topic token");
+
+		const mailboxRow = await scopedCall("register_push_topic", mailboxToken, {
+			url: "https://ntfy.example/by-mailbox",
+		});
+		const mailboxTopic = (mailboxRow.body.result as { topic: NtfyTopic }).topic;
+
+		const appRow = await scopedCall("register_push_topic", appToken, {
+			url: "https://ntfy.example/by-app",
+			name: "Desk",
+		});
+		expect(appRow.status).toBe(200);
+		const appTopic = (appRow.body.result as { topic: NtfyTopic }).topic;
+		expect(appTopic.mailbox_ids).toBe("all");
+
+		// The app token sees every row...
+		const listed = await scopedCall("list_push_topics", appToken);
+		expect(
+			(listed.body.result as { topics: NtfyTopic[] }).topics
+				.map((row) => row.id)
+				.sort(),
+		).toEqual([mailboxTopic.id, appTopic.id].sort());
+
+		// ...tests the mailbox-registered one through the guarded path...
+		const fetchImpl = vi.fn<typeof fetch>(async () => new Response(null, { status: 202 }));
+		vi.stubGlobal("fetch", fetchImpl);
+		const tested = await scopedCall("test_push_topic", appToken, { id: mailboxTopic.id });
+		expect(tested.status).toBe(200);
+		expect(tested.body.result).toEqual({ ok: true, status: 202 });
+		vi.unstubAllGlobals();
+
+		// ...and unregisters it.
+		const removed = await scopedCall("unregister_push_topic", appToken, {
+			id: mailboxTopic.id,
+		});
+		expect(removed.status).toBe(200);
+		expect((await listNtfyTopics(appEnv)).map((row) => row.id)).toEqual([appTopic.id]);
+	});
+
+	it("gates the four tools by the manage scope for both kinds", async () => {
+		const mailbox = "push-topics-scope@example.com";
+		const { token: readToken } = await mintToken(mailbox, ["read"]);
+		const { token: readAppToken } = await mintAppToken(["read"], "Read-only app token");
+
+		const answers = [
+			await scopedCall("register_push_topic", readToken, { url: "https://ntfy.example/x" }),
+			await scopedCall("list_push_topics", readToken),
+			await scopedCall("unregister_push_topic", readAppToken, { id: "x" }),
+			await scopedCall("test_push_topic", readAppToken, { id: "x" }),
+		];
+		for (const answer of answers) {
+			expect(answer.status).toBe(403);
+			expect(answer.body.error).toBe("This token lacks the manage scope");
+		}
 	});
 });

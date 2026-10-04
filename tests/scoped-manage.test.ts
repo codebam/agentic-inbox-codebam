@@ -174,6 +174,18 @@ describe("scoped tool maps", () => {
 			"send",
 		);
 	});
+
+	it("keeps the push-topic tools out of the map the /mcp gate reads", () => {
+		for (const tool of [
+			"register_push_topic",
+			"list_push_topics",
+			"unregister_push_topic",
+			"test_push_topic",
+		] as const) {
+			expect(SCOPED_TOOL_SCOPES).not.toHaveProperty(tool);
+			expect(SCOPED_SURFACE_ONLY_TOOL_SCOPES).toHaveProperty(tool, "manage");
+		}
+	});
 });
 
 // ── Manage scope: state changes ─────────────────────────────────────
