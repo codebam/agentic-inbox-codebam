@@ -135,6 +135,7 @@ import {
 } from "../shared/webhook";
 import { notifyNewEmail } from "./lib/webhook";
 import { notifyPushSubscriptions, resolveVapidConfig } from "./lib/webpush";
+import { notifyNtfy } from "./lib/ntfy";
 import {
 	normalizePushEndpoint,
 	normalizePushSubscription,
@@ -3809,6 +3810,28 @@ async function receiveEmail(event: InboundEmailEvent, env: Env, ctx: ExecutionCo
 		}
 	} else if (isSpam || ruleMarkedSpam) {
 		console.log(`Push skipped for ${mailboxId}: message is spam`);
+	}
+
+	// ntfy push notification for this arrival — the phone app's channel
+	// beside web push, and like it a notification only: never a send path,
+	// and never message content (the title is the sender, the body is the
+	// subject clamped to 120 characters, the click target opens this
+	// mailbox's message — workers/lib/ntfy.ts). Non-spam only, matching
+	// the rules above, and a clean no-op when no topic is registered.
+	// Best-effort: notifyNtfy logs and swallows every failure, and the
+	// waitUntil is wrapped anyway, so a notification problem can never
+	// affect delivery.
+	if (!isSpam && !ruleMarkedSpam) {
+		try {
+			ctx.waitUntil(notifyNtfy(env, mailboxId, {
+				sender: (parsedEmail.from?.address || "").toLowerCase(),
+				subject: parsedEmail.subject || "",
+				threadId,
+				emailId: messageId,
+			}));
+		} catch (e) {
+			console.error("Ntfy notification failed:", (e as Error).message);
+		}
 	}
 
 	// Do not auto-draft replies to spam: neither AI-classified spam, mail a
